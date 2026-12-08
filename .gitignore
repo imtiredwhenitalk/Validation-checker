@@ -1,0 +1,5 @@
+.venv
+/reports
+backend/__pycache__
+email.json
+application/__pycache__
