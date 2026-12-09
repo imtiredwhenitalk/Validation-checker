@@ -21,12 +21,12 @@ class MailProtocolResult:
 # (host, port) candidates per service. Tried in order.
 IMAP_SETTINGS: dict[str, list[tuple[str, int]]] = {
     "beget": [("imap.beget.com", 993)],
-    "timeweb": [("imap.timeweb.ru", 993), ("mail.timeweb.ru", 993)],
+    "timeweb": [("imap.timeweb.ru", 993)],
 }
 
 POP3_SETTINGS: dict[str, list[tuple[str, int]]] = {
-    "beget": [("pop3.beget.com", 995), ("pop.beget.com", 995)],
-    "timeweb": [("pop3.timeweb.ru", 995), ("mail.timeweb.ru", 995)],
+    "beget": [("pop3.beget.com", 995)],
+    "timeweb": [("pop3.timeweb.ru", 995)],
 }
 
 AUTH_FAILURE_MARKERS = (
@@ -59,9 +59,7 @@ def _check_imap_candidate(
     client = None
     try:
         client = imaplib.IMAP4_SSL(host=host, port=port, timeout=timeout, ssl_context=context)
-        # imaplib expects str; it will encode as needed. Use full email as login.
         typ, data = client.login(email, password)
-        # typ is usually 'OK'
         if str(typ).upper() == "OK":
             try:
                 client.logout()
@@ -69,7 +67,7 @@ def _check_imap_candidate(
                 pass
             return MailProtocolResult(
                 MailProtocolStatus.SUCCESS,
-                f"IMAP ???? ???????? ({host}:{port}).",
+                f"Вхід успішний. Пароль підходить (IMAP {host}:{port}).",
             )
         detail = ""
         if data:
@@ -77,32 +75,29 @@ def _check_imap_candidate(
                 detail = data[0].decode("utf-8", errors="replace") if isinstance(data[0], (bytes, bytearray)) else str(data[0])
             except Exception:
                 detail = str(data)
-        msg = f"IMAP ???????? ???? ({host}:{port}). {detail}".strip()
+        msg = f"Не вдалося увійти (IMAP {host}:{port}). {detail}".strip()
         if _is_auth_failure(msg):
-            return MailProtocolResult(MailProtocolStatus.FAILED, msg)
+            return MailProtocolResult(MailProtocolStatus.FAILED, f"Неправильний логін або пароль (IMAP {host}:{port}). {detail}".strip())
         return MailProtocolResult(MailProtocolStatus.ERROR, msg)
     except imaplib.IMAP4.error as e:
-        msg = f"IMAP ??????? ?????????????? ({host}:{port}): {e}"
-        # Most IMAP4.error on login are auth failures.
-        if _is_auth_failure(str(e)) or "authentication" in str(e).lower() or True:
-            # imaplib.IMAP4.error is commonly auth-related here; treat as FAILED unless clearly protocol.
-            text = str(e).lower()
-            if "socket" in text or "timed" in text:
-                return MailProtocolResult(MailProtocolStatus.ERROR, msg)
-            return MailProtocolResult(MailProtocolStatus.FAILED, msg)
+        text = str(e).lower()
+        msg = f"Помилка IMAP-авторизації ({host}:{port}): {e}"
+        if "socket" in text or "timed" in text:
+            return MailProtocolResult(MailProtocolStatus.ERROR, f"Таймаут/мережна помилка IMAP ({host}:{port}): {e}")
+        return MailProtocolResult(MailProtocolStatus.FAILED, f"Неправильний логін або пароль (IMAP {host}:{port}).")
     except (socket.timeout, TimeoutError) as e:
-        return MailProtocolResult(MailProtocolStatus.ERROR, f"IMAP ??????? ({host}:{port}): {e}")
+        return MailProtocolResult(MailProtocolStatus.ERROR, f"Таймаут підключення IMAP ({host}:{port}): {e}")
     except (ssl.SSLError, OSError, socket.gaierror) as e:
-        return MailProtocolResult(MailProtocolStatus.ERROR, f"IMAP ??????? ?'??????? ({host}:{port}): {e}")
+        return MailProtocolResult(MailProtocolStatus.ERROR, f"Помилка з'єднання IMAP ({host}:{port}): {e}")
     except Exception as e:
-        return MailProtocolResult(MailProtocolStatus.ERROR, f"IMAP ??????????? ??????? ({host}:{port}): {e}")
+        return MailProtocolResult(MailProtocolStatus.ERROR, f"Невідома помилка IMAP ({host}:{port}): {e}")
     finally:
         if client is not None:
             try:
                 client.shutdown()
             except Exception:
                 pass
-    return MailProtocolResult(MailProtocolStatus.ERROR, f"IMAP: ????????? ????????? ({host}:{port}).")
+    return MailProtocolResult(MailProtocolStatus.ERROR, f"IMAP: невідомий результат ({host}:{port}).")
 
 
 def _check_pop3_candidate(
@@ -120,31 +115,29 @@ def _check_pop3_candidate(
             pass
         return MailProtocolResult(
             MailProtocolStatus.SUCCESS,
-            f"POP3 ???? ???????? ({host}:{port}).",
+            f"Вхід успішний. Пароль підходить (POP3 {host}:{port}).",
         )
     except poplib.error_proto as e:
-        msg = f"POP3 ??????? ??????????????/????????? ({host}:{port}): {e}"
         text = str(e).lower()
-        if _is_auth_failure(text) or "-err" in text or "auth" in text or "login" in text:
-            # If it's clearly an auth failure, mark FAILED; else ERROR.
-            # Most POP3 -ERR on PASS are auth failures.
-            if "timed" in text or "socket" in text:
-                return MailProtocolResult(MailProtocolStatus.ERROR, msg)
-            return MailProtocolResult(MailProtocolStatus.FAILED, msg)
-        return MailProtocolResult(MailProtocolStatus.ERROR, msg)
+        if "timed" in text or "socket" in text:
+            return MailProtocolResult(MailProtocolStatus.ERROR, f"Таймаут/мережна помилка POP3 ({host}:{port}): {e}")
+        # Most POP3 -ERR on PASS are auth failures.
+        if _is_auth_failure(text) or "-err" in text or "auth" in text or "login" in text or "pass" in text:
+            return MailProtocolResult(MailProtocolStatus.FAILED, f"Неправильний логін або пароль (POP3 {host}:{port}).")
+        return MailProtocolResult(MailProtocolStatus.ERROR, f"Помилка POP3 ({host}:{port}): {e}")
     except (socket.timeout, TimeoutError) as e:
-        return MailProtocolResult(MailProtocolStatus.ERROR, f"POP3 ??????? ({host}:{port}): {e}")
+        return MailProtocolResult(MailProtocolStatus.ERROR, f"Таймаут підключення POP3 ({host}:{port}): {e}")
     except (ssl.SSLError, OSError, socket.gaierror) as e:
-        return MailProtocolResult(MailProtocolStatus.ERROR, f"POP3 ??????? ?'??????? ({host}:{port}): {e}")
+        return MailProtocolResult(MailProtocolStatus.ERROR, f"Помилка з'єднання POP3 ({host}:{port}): {e}")
     except Exception as e:
-        return MailProtocolResult(MailProtocolStatus.ERROR, f"POP3 ??????????? ??????? ({host}:{port}): {e}")
+        return MailProtocolResult(MailProtocolStatus.ERROR, f"Невідома помилка POP3 ({host}:{port}): {e}")
     finally:
         if client is not None:
             try:
                 client.close()
             except Exception:
                 pass
-    return MailProtocolResult(MailProtocolStatus.ERROR, f"POP3: ????????? ????????? ({host}:{port}).")
+    return MailProtocolResult(MailProtocolStatus.ERROR, f"POP3: невідомий результат ({host}:{port}).")
 
 
 def _check_candidates(
@@ -161,10 +154,10 @@ def _check_candidates(
     if not candidates:
         return MailProtocolResult(
             MailProtocolStatus.ERROR,
-            f"????????? ?????? '{service}': ????? ????????????? {protocol_name}-?????.",
+            f"Невідомий сервіс '{service}': немає налаштованого {protocol_name}-хоста.",
         )
     if not password:
-        return MailProtocolResult(MailProtocolStatus.FAILED, "?????? ????????.")
+        return MailProtocolResult(MailProtocolStatus.FAILED, "Пароль порожній (перевірка неможлива).")
 
     last_error: MailProtocolResult | None = None
     for host, port in candidates:
@@ -179,7 +172,7 @@ def _check_candidates(
 
     return last_error or MailProtocolResult(
         MailProtocolStatus.ERROR,
-        f"{protocol_name}: ?? ??????? ???????? ?????????.",
+        f"{protocol_name}: не вдалося виконати перевірку.",
     )
 
 
