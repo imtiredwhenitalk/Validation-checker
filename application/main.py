@@ -34,19 +34,23 @@ def _build_parser() -> argparse.ArgumentParser:
     options = parser.add_argument_group("Параметри")
     options.add_argument("-h", "--help", action="help", help="Показати це повідомлення та завершити роботу")
     positional.add_argument("email", nargs="?", metavar="АДРЕСА", help="Перевірити одну email-адресу")
-    options.add_argument("--file", type=Path, metavar="ФАЙЛ", help="JSON-файл зі списком адрес (за замовчуванням — emails/email.json)")
-    options.add_argument("--report", type=Path, metavar="ШЛЯХ", help="Шлях для HTML-звіту DNS-перевірки (за замовчуванням — reports/email_check_report.html)")
-    options.add_argument("--text-report", type=Path, metavar="ШЛЯХ", help="Шлях для текстового звіту DNS-перевірки (за замовчуванням — reports/email_check_report.txt)")
-    options.add_argument("--valid-output", type=Path, metavar="ШЛЯХ", help="Шлях для текстового файлу з валідними адресами (за замовчуванням — reports/valid_emails.txt)")
+    options.add_argument("--file", type=Path, metavar="ФАЙЛ", help="JSON/TXT файл зі списком адрес (за замовчуванням — emails/email.json)")
+    options.add_argument("--service", metavar="НАЗВА", help="Назва сервісу для записів з TXT (наприклад: timeweb, beget). Для JSON теж може перевизначити service.")
+    options.add_argument("--report", type=Path, metavar="ШЛЯХ", help="Шлях для HTML-звіту DNS-перевірки")
+    options.add_argument("--text-report", type=Path, metavar="ШЛЯХ", help="Шлях для текстового звіту DNS-перевірки")
+    options.add_argument("--valid-output", type=Path, metavar="ШЛЯХ", help="Шлях для текстового файлу з валідними адресами")
 
     # IMAP / POP3
-    options.add_argument("--check-imap", action="store_true", help="Перевірити вхід по IMAP (SSL) за логіном/паролем/сервісом з JSON.")
-    options.add_argument("--check-pop3", action="store_true", help="Перевірити вхід по POP3 (SSL) за логіном/паролем/сервісом з JSON.")
-    options.add_argument("--imap-report-html", type=Path, metavar="ШЛЯХ", help="Шлях для HTML-звіту IMAP (за замовчуванням — reports/imap_check_report.html)")
-    options.add_argument("--pop3-report-html", type=Path, metavar="ШЛЯХ", help="Шлях для HTML-звіту POP3 (за замовчуванням — reports/pop3_check_report.html)")
+    options.add_argument("--check-imap", action="store_true", help="Перевірити вхід по IMAP (SSL) за логіном/паролем/сервісом.")
+    options.add_argument("--check-pop3", action="store_true", help="Перевірити вхід по POP3 (SSL) за логіном/паролем/сервісом.")
+    options.add_argument("--imap-report-html", type=Path, metavar="ШЛЯХ", help="Шлях для HTML-звіту IMAP")
+    options.add_argument("--pop3-report-html", type=Path, metavar="ШЛЯХ", help="Шлях для HTML-звіту POP3")
     options.add_argument("--protocol-timeout", type=int, default=20, metavar="СЕК", help="Таймаут IMAP/POP3 підключення (секунди, за замовчуванням 20).")
 
     options.add_argument("--only-valid", action="store_true", help="Для перевірок IMAP/POP3 брати лише адреси з валідним DNS-маршрутом.")
+    options.add_argument("--offset", type=int, default=0, metavar="N", help="Пропустити перші N записів (для запуску по частинах).")
+    options.add_argument("--limit", type=int, default=0, metavar="N", help="Перевірити не більше N записів (0 = без ліміту).")
+    options.add_argument("--report-prefix", metavar="NAME", help="Префікс імені файлів звітів (зручно при паралельному запуску).")
     return parser
 
 
@@ -88,9 +92,6 @@ def _print_grouped_summary(title: str, rows: list[tuple[str, str, str, object]],
         print("  (немає)")
 
 
-
-
-
 def _run_protocol_checks(
     records: list[EmailRecord],
     *,
@@ -124,6 +125,37 @@ def _protocol_exit_code(results: list[tuple[str, str, str, MailProtocolResult]])
     return 0
 
 
+def _report_paths(args: argparse.Namespace, source_file: Path | None, *, explicit_file: bool) -> dict[str, Path]:
+    base = Path(__file__).resolve().parents[1] / "reports"
+    prefix = (args.report_prefix or "").strip()
+    if not prefix and explicit_file and source_file is not None:
+        # Auto-prefix by source file name to avoid collisions in parallel runs.
+        prefix = source_file.stem
+
+    def pick(explicit: Path | None, default_name: str) -> Path:
+        if explicit is not None:
+            return explicit
+        return base / f"{prefix}_{default_name}" if prefix else base / default_name
+
+    # For backward-compatible default run keep old names.
+    if not prefix:
+        return {
+            "report": args.report or base / "email_check_report.html",
+            "text": args.text_report or base / "email_check_report.txt",
+            "valid": args.valid_output or base / "valid_emails.txt",
+            "imap": args.imap_report_html or base / "imap_check_report.html",
+            "pop3": args.pop3_report_html or base / "pop3_check_report.html",
+        }
+
+    return {
+        "report": pick(args.report, "dns_report.html"),
+        "text": pick(args.text_report, "dns_report.txt"),
+        "valid": pick(args.valid_output, "valid_emails.txt"),
+        "imap": pick(args.imap_report_html, "imap_report.html"),
+        "pop3": pick(args.pop3_report_html, "pop3_report.html"),
+    }
+
+
 def main() -> int:
     parser = _build_parser()
     args = parser.parse_args()
@@ -131,21 +163,37 @@ def main() -> int:
     if args.email is not None and args.file is not None:
         parser.error("вкажіть email-адресу або --file, але не обидва варіанти")
     if (args.check_imap or args.check_pop3) and args.email is not None:
-        parser.error("для перевірки IMAP/POP3 використовуйте --file (JSON з email/password/service)")
+        parser.error("для перевірки IMAP/POP3 використовуйте --file (JSON/TXT з email:password)")
 
+    source_file: Path | None = None
     # Load records
     if args.email is not None:
-        email_records = [EmailRecord(email=args.email, service="Не вказано")]
+        service = (args.service or "Не вказано").strip() or "Не вказано"
+        email_records = [EmailRecord(email=args.email, service=service)]
     else:
-        path = (
+        source_file = (
             args.file
             or Path(__file__).resolve().parents[1] / "emails" / "email.json"
         )
         try:
-            email_records = load_email_records(path)
+            email_records = load_email_records(source_file, default_service=args.service)
         except (OSError, ValueError) as error:
             print(f"ПОМИЛКА: {error}", file=sys.stderr)
             return 2
+
+    total_loaded = len(email_records)
+    offset = max(0, int(args.offset or 0))
+    limit = max(0, int(args.limit or 0))
+    if offset or limit:
+        end = offset + limit if limit else None
+        email_records = email_records[offset:end]
+        print(f"Вибрано записів: {len(email_records)} (з {total_loaded}, offset={offset}, limit={limit or 'всі'})")
+
+    if not email_records:
+        print("ПОМИЛКА: після застосування offset/limit не залишилось записів.", file=sys.stderr)
+        return 2
+
+    paths = _report_paths(args, source_file, explicit_file=args.file is not None)
 
     # DNS/format validation (always performed, as before)
     domain_cache: dict[str, ValidationResult] = {}
@@ -158,18 +206,9 @@ def main() -> int:
         results.append((record.email, record.service, record.password, result))
         print(f"[{_status_label(result.status)}] {record.email} ({record.service}): {result.message}")
 
-    report_path = (
-        args.report
-        or Path(__file__).resolve().parents[1] / "reports" / "email_check_report.html"
-    )
-    text_report_path = (
-        args.text_report
-        or Path(__file__).resolve().parents[1] / "reports" / "email_check_report.txt"
-    )
-    valid_output_path = (
-        args.valid_output
-        or Path(__file__).resolve().parents[1] / "reports" / "valid_emails.txt"
-    )
+    report_path = paths["report"]
+    text_report_path = paths["text"]
+    valid_output_path = paths["valid"]
     try:
         write_html_report(results, report_path)
         write_text_report(results, text_report_path)
@@ -181,6 +220,12 @@ def main() -> int:
     print(f"HTML-звіт: {report_path}")
     print(f"Текстовий звіт: {text_report_path}")
     print(f"Валідні адреси (текст): {valid_output_path}")
+    print(
+        "Підсумок: "
+        f"{counts[ValidationStatus.VALID]} успішно, "
+        f"{counts[ValidationStatus.INVALID]} не пройшли перевірку, "
+        f"{counts[ValidationStatus.ERROR]} помилок"
+    )
     _print_grouped_summary(
         "DNS/формат",
         results,
@@ -213,15 +258,12 @@ def main() -> int:
             checker=check_imap_login,
             timeout=args.protocol_timeout,
         )
-        imap_report_html_path = args.imap_report_html or Path(__file__).resolve().parents[1] / "reports" / "imap_check_report.html"
+        imap_report_html_path = paths["imap"]
         try:
             write_protocol_report("IMAP", imap_results, Path(""), imap_report_html_path)
         except OSError as error:
             print(f"ПОМИЛКА: не вдалося створити IMAP звіт: {error}", file=sys.stderr)
             return 2
-        imap_counts = {status: 0 for status in MailProtocolStatus}
-        for _e, _s, _p, r in imap_results:
-            imap_counts[r.status] += 1
         print(f"IMAP звіт (HTML): {imap_report_html_path}")
         _print_grouped_summary(
             "IMAP",
@@ -240,15 +282,12 @@ def main() -> int:
             checker=check_pop3_login,
             timeout=args.protocol_timeout,
         )
-        pop3_report_html_path = args.pop3_report_html or Path(__file__).resolve().parents[1] / "reports" / "pop3_check_report.html"
+        pop3_report_html_path = paths["pop3"]
         try:
             write_protocol_report("POP3", pop3_results, Path(""), pop3_report_html_path)
         except OSError as error:
             print(f"ПОМИЛКА: не вдалося створити POP3 звіт: {error}", file=sys.stderr)
             return 2
-        pop3_counts = {status: 0 for status in MailProtocolStatus}
-        for _e, _s, _p, r in pop3_results:
-            pop3_counts[r.status] += 1
         print(f"POP3 звіт (HTML): {pop3_report_html_path}")
         _print_grouped_summary(
             "POP3",
@@ -258,12 +297,14 @@ def main() -> int:
         )
         pop3_exit_code = _protocol_exit_code(pop3_results)
 
-    # Exit code priority: any ERROR -> 2, else any FAILED -> 1, else DNS invalid -> 1, else 0
-    if counts[ValidationStatus.ERROR] or imap_exit_code == 2 or pop3_exit_code == 2:
+    # Preserve original exit semantics for DNS checks, but surface protocol failures too.
+    if counts[ValidationStatus.ERROR]:
         return 2
-    if imap_exit_code == 1 or pop3_exit_code == 1:
-        return 1
+    if imap_exit_code == 2 or pop3_exit_code == 2:
+        return 2
     if counts[ValidationStatus.INVALID]:
+        return 1
+    if imap_exit_code == 1 or pop3_exit_code == 1:
         return 1
     return 0
 
